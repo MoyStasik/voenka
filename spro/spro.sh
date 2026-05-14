@@ -145,7 +145,7 @@ while true; do
         unset "first_y[$target_id]"
 
         log_to_file "$LOGS_DIR/${NAME,,}.log" \
-            "2-я засечка ID:$target_id скорость:$speed_ms м/с"
+            "2-я засечка ID:$target_id"
 
         # ── Fire if we have ammo ───────────────────────────────────────
         if (( AMMO <= 0 )); then

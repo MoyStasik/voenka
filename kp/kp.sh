@@ -7,6 +7,7 @@ PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$PROJECT_DIR/config.sh"
 source "$PROJECT_DIR/lib.sh"
 
+
 NAME="KP"
 
 check_environment "$NAME"
@@ -25,14 +26,17 @@ db_init
 
 # Track last health check time
 declare -A last_ping_time
+declare -A last_msg_time
 declare -A subsystem_alive
-declare -A ping_fail_count
+declare -A last_logged_status
+declare -A processed_targets
 HEALTH_CHECK_COUNT=0
 SUBSYSTEMS=("RLS1" "RLS2" "RLS3" "SPRO" "ZRDN1" "ZRDN2" "ZRDN3")
 for sub in "${SUBSYSTEMS[@]}"; do
     subsystem_alive["$sub"]="starting"
     last_ping_time["$sub"]=0
-    ping_fail_count["$sub"]=0
+    last_msg_time["$sub"]=0
+    last_logged_status["$sub"]="unknown"
 done
 
 echo "[$NAME] Командный пункт ВКО запущен. PID=$$"
@@ -56,23 +60,60 @@ process_message() {
     # Parse: timestamp|sender|msg_type|target_id|x|y|extra
     IFS='|' read -r ts sender msg_type target_id x y info <<< "$plaintext"
 
+    # Любое сообщение от подсистемы — признак работоспособности
+    if [[ -n "$sender" && "$sender" != "KP" ]]; then
+        if [[ "${subsystem_alive[$sender]}" == "unreachable" ]]; then
+            log_to_file "$LOGS_DIR/kp.log" "[$NAME] $sender восстановлен: работоспособность подтверждена"
+            db_log_health "$(timestamp)" "$sender" "alive"
+            last_logged_status["$sender"]="alive"
+        fi
+        subsystem_alive["$sender"]="alive"
+        last_msg_time["$sender"]=$(date +%s)
+    fi
+
+    # Определяем тип цели по ID (последний символ)
+    local target_type=""
+    local ttype="${target_id: -1:1}"  # last char of ID = type
+    case "$ttype" in
+        b) target_type="Бал.блок" ;;
+        s) target_type="Самолет" ;;
+        r) target_type="К.ракета" ;;
+        *) target_type="Неизвестно" ;;
+    esac
+
+    # Генерируем уникальный ключ для отслеживания цели
+    # Пропускаем дедупликацию для служебных сообщений (pong, status, no_ammo и т.д.)
+    local target_key="$target_id:$msg_type"
+    case "$msg_type" in
+        pong|status|no_ammo|ammo_restored)
+            # Не дедуплицируем — это контрольные сообщения без реального target_id
+            ;;
+        *)
+            if [[ "${processed_targets[$target_key]:-0}" -eq 1 ]]; then
+                rm -f "$file"
+                return
+            fi
+            processed_targets["$target_key"]=1
+            ;;
+    esac
+
     # Log to main journal
     local display_msg=""
     case "$msg_type" in
         detected)
-            display_msg="$sender обнаружена цель ID:$target_id с координатами $x $y"
+            display_msg="$sender обнаружена $target_type цель ID:$target_id с координатами $x $y ($info)"
             ;;
         direction_spro)
-            display_msg="$sender цель движется в направлении СПРО ID:$target_id"
+            display_msg="$sender $target_type цель движется в направлении СПРО ID:$target_id ($info)"
             ;;
         shot)
-            display_msg="$sender выстрел по цели ID:$target_id $info"
+            display_msg="$sender выстрел по $target_type цели ID:$target_id $info"
             ;;
         hit)
-            display_msg="$sender цель уничтожена ID:$target_id $info"
+            display_msg="$sender $target_type цель уничтожена ID:$target_id $info"
             ;;
         miss)
-            display_msg="$sender промах по цели ID:$target_id $info"
+            display_msg="$sender промах по $target_type цели ID:$target_id $info"
             ;;
         no_ammo)
             display_msg="$sender боекомплект израсходован"
@@ -81,9 +122,7 @@ process_message() {
             display_msg="$sender боекомплект пополнен $info"
             ;;
         pong)
-            display_msg="$sender работоспособность подтверждена"
-            subsystem_alive["$sender"]="alive"
-            ping_fail_count["$sender"]=0
+            # Признак работоспособности уже учтён выше
             ;;
         status)
             display_msg="$sender статус: $info"
@@ -93,11 +132,13 @@ process_message() {
             ;;
     esac
 
-    log_to_file "$LOGS_DIR/kp.log" "$display_msg"
+    if [[ -n "$display_msg" ]]; then
+        log_to_file "$LOGS_DIR/kp.log" "$display_msg"
+    fi
 
     # Log to per-subsystem journal
     local sub_log="${LOGS_DIR}/${sender,,}.log"
-    log_to_file "$sub_log" "$msg_type ID:$target_id $info"
+    log_to_file "$sub_log" "$msg_type $target_type ID:$target_id $info"
 
     # Log to database
     db_log_event "$ts" "$sender" "$msg_type" "$target_id" "$x" "$y" "$info"
@@ -105,15 +146,7 @@ process_message() {
     # Track destruction stats in DB
     case "$msg_type" in
         hit|miss)
-            local ttype="${target_id: -1:1}"  # last char of ID = type
-            local tname=""
-            case "$ttype" in
-                b) tname="Бал.блок" ;;
-                s) tname="Самолет" ;;
-                r) tname="К.ракета" ;;
-                *) tname="Неизвестно" ;;
-            esac
-            db_log_destruction "$ts" "$sender" "$target_id" "$tname" "$msg_type" "$x" "$y"
+            db_log_destruction "$ts" "$sender" "$target_id" "$target_type" "$msg_type" "$x" "$y"
             ;;
     esac
 
@@ -126,30 +159,30 @@ process_message() {
     rm -f "$file"
 }
 
-# ─── Health check ──────────────────────────────────────────────────────────
 perform_health_check() {
     local now
     now=$(date +%s)
     ((HEALTH_CHECK_COUNT++))
 
     for sub in "${SUBSYSTEMS[@]}"; do
-        local last="${last_ping_time[$sub]}"
-        if (( now - last >= HEALTH_CHECK_INTERVAL )); then
+        # Периодический ping для поддержания потока сообщений
+        if (( now - ${last_ping_time[$sub]} >= HEALTH_CHECK_INTERVAL )); then
             send_kp_command "$sub" "ping" "health_check"
             last_ping_time["$sub"]=$now
+        fi
 
-            # Log failure only after first check — give subsystems time to respond
-            if [[ "${subsystem_alive[$sub]}" == "unknown" && $HEALTH_CHECK_COUNT -gt 1 ]]; then
-                ping_fail_count[$sub]=$(( ${ping_fail_count[$sub]} + 1 ))
-                if (( ${ping_fail_count[$sub]} >= 2 )); then
-                    log_to_file "$LOGS_DIR/kp.log" "[$NAME] $sub не отвечает на проверку работоспособности"
-                    db_log_health "$(timestamp)" "$sub" "unreachable"
-                fi
+        # Подсистема недоступна, если молчит > 60 секунд
+        if (( ${last_msg_time[$sub]:-0} > 0 && now - ${last_msg_time[$sub]} > 60 )); then
+            if [[ "${last_logged_status[$sub]}" != "unreachable" ]]; then
+                log_to_file "$LOGS_DIR/kp.log" "[$NAME] $sub не отвечает на проверку работоспособности"
+                db_log_health "$(timestamp)" "$sub" "unreachable"
+                last_logged_status["$sub"]="unreachable"
             fi
-            subsystem_alive["$sub"]="unknown"
+            subsystem_alive["$sub"]="unreachable"
         fi
     done
 }
+
 
 # ─── Main loop ─────────────────────────────────────────────────────────────
 echo "[$NAME] Начало основного цикла..."

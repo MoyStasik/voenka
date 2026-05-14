@@ -2,17 +2,16 @@
 # ВКО Simulation — Shared Library
 # Source this from all component scripts after config.sh
 
-# ─── Security: prevent non-Bash, non-Linux/macOS, root ─────────────────────
+# ─── Security: prevent non-Bash, non-Linux, root ─────────────────────
 check_environment() {
     local subsystem_name="$1"
 
-    # 1. Must be Bash >= 4
     (( BASH_VERSINFO[0] < 4 )) && {
         echo "[ERROR] $subsystem_name: Требуется Bash >= 4, текущий: $BASH_VERSION" >&2
         exit 1
     }
 
-    # 2. Must be Linux (allow macOS for development)
+    # 2. Must be Linux
     local os
     os="$(uname -s)"
     if [[ "$os" != "Linux" && "$os" != "Darwin" ]]; then
@@ -93,23 +92,44 @@ read_target_coords() {
 # Scan target directory and return the LATEST file (by mtime) per target ID.
 # Output: target_id x y (one line per unique target)
 list_latest_targets() {
-    local id m file x y
+    local id m file x y now
     declare -A best_file
     declare -A best_mtime
 
-    for file in "$TARGET_DIR"/*; do
-        [[ -f "$file" ]] || continue
+    # Pre-filter with find to avoid iterating thousands of stale files.
+    # -mtime -5s = modified less than 5 seconds ago (BSD + GNU find).
+    # Falls back to manual glob + staleness check if find returns nothing.
+    while IFS= read -r -d '' file; do
         id=$(extract_id_from_filename "$(basename "$file")")
         [[ -z "$id" || ${#id} -ne 7 ]] && continue
 
-        m=$(stat -f %m "$file" 2>/dev/null || stat -c %Y "$file" 2>/dev/null || echo 0)
+        m=$(perl -e 'print((stat(shift))[9])' "$file" 2>/dev/null || echo 0)
         [[ "$m" == "0" ]] && continue
 
         if [[ -z "${best_mtime[$id]:-}" || "$m" -gt "${best_mtime[$id]}" ]]; then
             best_mtime[$id]="$m"
             best_file[$id]="$file"
         fi
-    done
+    done < <(find "$TARGET_DIR" -type f -mtime -5s -print0 2>/dev/null)
+
+    # Fallback for systems where find -mtime -5s is unsupported
+    if [[ ${#best_file[@]} -eq 0 ]]; then
+        now=$(date +%s)
+        for file in "$TARGET_DIR"/*; do
+            [[ -f "$file" ]] || continue
+            id=$(extract_id_from_filename "$(basename "$file")")
+            [[ -z "$id" || ${#id} -ne 7 ]] && continue
+
+            m=$(perl -e 'print((stat(shift))[9])' "$file" 2>/dev/null || echo 0)
+            [[ "$m" == "0" ]] && continue
+            (( now - m > 3 )) && continue
+
+            if [[ -z "${best_mtime[$id]:-}" || "$m" -gt "${best_mtime[$id]}" ]]; then
+                best_mtime[$id]="$m"
+                best_file[$id]="$file"
+            fi
+        done
+    fi
 
     for id in "${!best_file[@]}"; do
         local coords

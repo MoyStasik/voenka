@@ -23,6 +23,7 @@ LAST_RESUPPLY_TIME=0
 
 declare -A first_x
 declare -A first_y
+declare -A first_ts
 declare -A detected_sent
 declare -A ignore_target
 declare -A shot_pending
@@ -67,6 +68,7 @@ cleanup_stale() {
             unset "last_seen[$target_id]"
             unset "first_x[$target_id]"
             unset "first_y[$target_id]"
+            unset "first_ts[$target_id]"
             unset "detected_sent[$target_id]"
             unset "ignore_target[$target_id]"
             unset "shot_pending[$target_id]"
@@ -133,19 +135,27 @@ while true; do
         if [[ -z "${first_x[$target_id]:-}" ]]; then
             first_x[$target_id]="$tx"
             first_y[$target_id]="$ty"
+            first_ts[$target_id]=$(epoch_ms)
             continue
         fi
 
-        # ── Compute speed (distance ≈ m/s since 1 cycle ≈ 1 sec) ──────
-        speed_ms=$(calc_distance "${first_x[$target_id]}" "${first_y[$target_id]}" "$tx" "$ty")
-        if (( speed_ms == 0 )); then
+        # ── Compute speed = distance / elapsed time ──────────────────
+        now_ms=$(epoch_ms)
+        dt=$(( now_ms - ${first_ts[$target_id]} ))
+        if (( dt <= 0 )); then
+            dt=$(awk -v s="$SLEEP_TIME" 'BEGIN {printf "%.0f", s * 1000}')
+        fi
+        dist=$(calc_distance "${first_x[$target_id]}" "${first_y[$target_id]}" "$tx" "$ty")
+        speed_ms=$(awk -v d="$dist" -v t="$dt" 'BEGIN {printf "%.0f\n", d / (t / 1000.0)}')
+        if [[ "$speed_ms" == "0" ]]; then
             continue
         fi
         unset "first_x[$target_id]"
         unset "first_y[$target_id]"
+        unset "first_ts[$target_id]"
 
         log_to_file "$LOGS_DIR/${ZRDN_NAME,,}.log" \
-            "2-я засечка ID:$target_id скорость:$speed_ms м/с"
+            "2-я засечка ID:$target_id"
 
         # ── Fire if we have ammo ───────────────────────────────────────
         if (( AMMO <= 0 )); then

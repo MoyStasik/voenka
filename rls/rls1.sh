@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ВКО Simulation — RLS-1: Воронеж-ДМ, Новосибирск
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
